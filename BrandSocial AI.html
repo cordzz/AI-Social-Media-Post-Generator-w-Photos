@@ -1,0 +1,377 @@
+import React, { useState, useEffect, useRef } from 'react';
+
+// --- Utility SVGs ---
+const SparklesIcon = () => (
+  <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z" />
+    <path d="M5 3v4" /><path d="M19 17v4" /><path d="M3 5h4" /><path d="M17 19h4" />
+  </svg>
+);
+
+const CopyIcon = () => (
+  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+    <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+  </svg>
+);
+
+const CheckIcon = () => (
+  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <polyline points="20 6 9 17 4 12" />
+  </svg>
+);
+
+const ImageIcon = () => (
+  <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <rect width="18" height="18" x="3" y="3" rx="2" ry="2" />
+    <circle cx="9" cy="9" r="2" />
+    <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" />
+  </svg>
+);
+
+const API_KEY = ""; // Kept empty as per instructions, injected by the environment
+
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+// Helper for exponential backoff API calls
+async function fetchWithRetry(url, options, maxRetries = 3) {
+  let attempt = 0;
+  while (attempt < maxRetries) {
+    try {
+      const response = await fetch(url, options);
+      if (!response.ok) {
+        if (response.status === 429) {
+          throw new Error("Rate limited");
+        }
+        throw new Error(`HTTP error! status: ${response.status}`);
+      }
+      return await response.json();
+    } catch (error) {
+      attempt++;
+      if (attempt >= maxRetries) throw error;
+      await sleep(1000 * Math.pow(2, attempt)); // 2s, 4s, 8s...
+    }
+  }
+}
+
+// Generate Text (Social Posts & Image Prompts) via Gemini 3 Flash Preview
+async function generatePostConcepts(keyword, tone) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${API_KEY}`;
+  
+  const systemPrompt = `You are an expert social media manager. Create 2 highly engaging social media posts based on the provided keyword. 
+  The tone of the brand is: ${tone}. 
+  Ensure each post has suitable emojis and hashtags. 
+  For each post, also generate a detailed, descriptive image prompt that an AI image generator (like Imagen) can use to create a compelling, brand-aligned, high-quality accompanying image.`;
+
+  const payload = {
+    contents: [{ parts: [{ text: `Keyword: ${keyword}` }] }],
+    systemInstruction: { parts: [{ text: systemPrompt }] },
+    generationConfig: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: "ARRAY",
+        items: {
+          type: "OBJECT",
+          properties: {
+            copy: { type: "STRING", description: "The social media text including emojis and hashtags." },
+            imagePrompt: { type: "STRING", description: "A highly detailed prompt for an AI image generator. Specify style, lighting, subject, and mood. Ensure it aligns with a high-end brand aesthetic." }
+          },
+          required: ["copy", "imagePrompt"]
+        }
+      }
+    }
+  };
+
+  const data = await fetchWithRetry(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+
+  if (data.candidates && data.candidates.length > 0) {
+    const jsonText = data.candidates[0].content.parts[0].text;
+    return JSON.parse(jsonText);
+  }
+  throw new Error("Failed to generate concepts");
+}
+
+// Generate Image via Imagen 4.0
+async function generateImage(prompt) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/imagen-4.0-generate-001:predict?key=${API_KEY}`;
+  
+  // Enhance the prompt slightly for better marketing results
+  const enhancedPrompt = `${prompt}, highly detailed, professional photography, 4k resolution, clean composition, vivid colors, marketing asset.`;
+
+  const payload = { 
+    instances: { prompt: enhancedPrompt }, 
+    parameters: { sampleCount: 1 } 
+  };
+
+  const data = await fetchWithRetry(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+
+  if (data.predictions && data.predictions.length > 0 && data.predictions[0].bytesBase64Encoded) {
+    return `data:image/png;base64,${data.predictions[0].bytesBase64Encoded}`;
+  }
+  throw new Error("Failed to generate image");
+}
+
+export default function BrandSocialApp() {
+  const [keyword, setKeyword] = useState('');
+  const [tone, setTone] = useState('Professional & Trustworthy');
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [posts, setPosts] = useState([]);
+  const [error, setError] = useState('');
+
+  const tones = [
+    'Professional & Trustworthy',
+    'Playful & Energetic',
+    'Inspirational & Visionary',
+    'Witty & Clever',
+    'Urgent & Promotional'
+  ];
+
+  const handleGenerate = async (e) => {
+    e.preventDefault();
+    if (!keyword.trim()) return;
+
+    setIsGenerating(true);
+    setError('');
+    setPosts([]);
+
+    try {
+      // 1. Generate text concepts and image prompts
+      const concepts = await generatePostConcepts(keyword, tone);
+      
+      // Initialize posts in state with loading indicators for images
+      const initialPosts = concepts.map(concept => ({
+        ...concept,
+        imageUrl: null,
+        isImageLoading: true,
+        imageError: false
+      }));
+      setPosts(initialPosts);
+
+      // 2. Generate images sequentially to manage rate limits and ensure smooth rendering
+      for (let i = 0; i < initialPosts.length; i++) {
+        try {
+          const imgUrl = await generateImage(initialPosts[i].imagePrompt);
+          setPosts(prev => prev.map((post, index) => 
+            index === i ? { ...post, imageUrl: imgUrl, isImageLoading: false } : post
+          ));
+        } catch (imgErr) {
+          console.error("Image generation failed for post", i, imgErr);
+          setPosts(prev => prev.map((post, index) => 
+            index === i ? { ...post, isImageLoading: false, imageError: true } : post
+          ));
+        }
+      }
+    } catch (err) {
+      console.error(err);
+      setError("An error occurred while generating your content. Please try again.");
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const PostCard = ({ post, index }) => {
+    const [copied, setCopied] = useState(false);
+
+    const handleCopy = () => {
+      // Using execCommand as fallback for iframe environments
+      const textArea = document.createElement("textarea");
+      textArea.value = post.copy;
+      document.body.appendChild(textArea);
+      textArea.select();
+      try {
+        document.execCommand('copy');
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2000);
+      } catch (err) {
+        console.error('Failed to copy', err);
+      }
+      document.body.removeChild(textArea);
+    };
+
+    return (
+      <div className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden flex flex-col md:flex-row transition-all hover:shadow-md">
+        {/* Image Section */}
+        <div className="w-full md:w-2/5 lg:w-1/3 relative bg-slate-50 min-h-[250px] flex items-center justify-center border-b md:border-b-0 md:border-r border-slate-100">
+          {post.isImageLoading ? (
+             <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-100/50 space-y-3">
+               <div className="w-8 h-8 border-4 border-indigo-200 border-t-indigo-600 rounded-full animate-spin"></div>
+               <span className="text-xs font-medium text-slate-500 uppercase tracking-widest">Crafting Image...</span>
+             </div>
+          ) : post.imageError ? (
+            <div className="flex flex-col items-center text-slate-400 space-y-2 p-6 text-center">
+               <ImageIcon />
+               <span className="text-sm">Image generation failed or timed out.</span>
+            </div>
+          ) : (
+            <img 
+              src={post.imageUrl} 
+              alt="Generated brand asset" 
+              className="w-full h-full object-cover absolute inset-0"
+            />
+          )}
+        </div>
+
+        {/* Content Section */}
+        <div className="p-6 flex-1 flex flex-col">
+          <div className="flex items-center justify-between mb-4">
+            <span className="inline-flex items-center rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold text-indigo-700">
+              Concept {index + 1}
+            </span>
+            <button 
+              onClick={handleCopy}
+              className="text-slate-400 hover:text-indigo-600 transition-colors flex items-center gap-1.5 text-sm font-medium"
+              title="Copy text"
+            >
+              {copied ? <CheckIcon /> : <CopyIcon />}
+              {copied ? 'Copied!' : 'Copy'}
+            </button>
+          </div>
+          
+          <div className="flex-1 whitespace-pre-wrap text-slate-700 leading-relaxed text-[15px]">
+            {post.copy}
+          </div>
+
+          <div className="mt-6 pt-4 border-t border-slate-100">
+            <h4 className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">Image Prompt Used</h4>
+            <p className="text-xs text-slate-500 italic">"{post.imagePrompt}"</p>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 font-sans text-slate-900 selection:bg-indigo-100 selection:text-indigo-900">
+      
+      {/* Header */}
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-10">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <div className="bg-indigo-600 text-white p-1.5 rounded-lg">
+              <SparklesIcon />
+            </div>
+            <h1 className="text-xl font-bold tracking-tight text-slate-900">BrandSocial<span className="text-indigo-600">AI</span></h1>
+          </div>
+          <div className="text-sm font-medium text-slate-500">
+            Social Media Generation Studio
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
+        
+        {/* Input Section */}
+        <section className="bg-white p-6 sm:p-8 rounded-3xl shadow-sm border border-slate-200">
+          <div className="mb-6">
+            <h2 className="text-2xl font-bold text-slate-900 mb-2">What are we posting about today?</h2>
+            <p className="text-slate-500">Enter a topic, product, or campaign to generate brand-aligned copy and imagery.</p>
+          </div>
+
+          <form onSubmit={handleGenerate} className="space-y-6">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+              <div className="md:col-span-2 space-y-2">
+                <label htmlFor="keyword" className="block text-sm font-semibold text-slate-700">
+                  Topic / Keyword
+                </label>
+                <input
+                  id="keyword"
+                  type="text"
+                  value={keyword}
+                  onChange={(e) => setKeyword(e.target.value)}
+                  placeholder="e.g. Launching our new eco-friendly water bottle"
+                  className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-shadow outline-none text-slate-900 bg-slate-50 focus:bg-white"
+                  required
+                />
+              </div>
+              
+              <div className="space-y-2">
+                <label htmlFor="tone" className="block text-sm font-semibold text-slate-700">
+                  Brand Tone
+                </label>
+                <select
+                  id="tone"
+                  value={tone}
+                  onChange={(e) => setTone(e.target.value)}
+                  className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition-shadow outline-none text-slate-900 bg-slate-50 focus:bg-white appearance-none cursor-pointer"
+                >
+                  {tones.map(t => (
+                    <option key={t} value={t}>{t}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end pt-2">
+              <button
+                type="submit"
+                disabled={isGenerating || !keyword.trim()}
+                className={`
+                  inline-flex items-center justify-center gap-2 px-8 py-3.5 rounded-xl text-sm font-semibold text-white transition-all
+                  ${isGenerating || !keyword.trim() 
+                    ? 'bg-slate-300 cursor-not-allowed' 
+                    : 'bg-indigo-600 hover:bg-indigo-700 hover:shadow-lg hover:-translate-y-0.5 active:translate-y-0'}
+                `}
+              >
+                {isGenerating ? (
+                  <>
+                    <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin"></div>
+                    Generating Magic...
+                  </>
+                ) : (
+                  <>
+                    <SparklesIcon />
+                    Generate Posts
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+        </section>
+
+        {/* Error State */}
+        {error && (
+          <div className="bg-red-50 text-red-700 p-4 rounded-xl text-sm font-medium border border-red-100 flex items-center gap-3">
+            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            {error}
+          </div>
+        )}
+
+        {/* Results Section */}
+        {posts.length > 0 && (
+          <section className="space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-500">
+            <div className="flex items-center justify-between px-1">
+              <h3 className="text-lg font-bold text-slate-900">Generated Assets</h3>
+              <span className="text-sm text-slate-500 font-medium">{posts.length} Concepts created</span>
+            </div>
+            
+            <div className="grid gap-8">
+              {posts.map((post, index) => (
+                <PostCard key={index} post={post} index={index} />
+              ))}
+            </div>
+          </section>
+        )}
+        
+        {/* Empty State placeholder */}
+        {!isGenerating && posts.length === 0 && !error && (
+           <div className="text-center py-20 px-4">
+             <div className="inline-flex items-center justify-center w-16 h-16 rounded-full bg-indigo-50 text-indigo-300 mb-4">
+               <ImageIcon />
+             </div>
+             <h3 className="text-lg font-medium text-slate-900 mb-1">No posts generated yet</h3>
+             <p className="text-slate-500 max-w-sm mx-auto">Enter a keyword and hit generate to create tailored social media copy and unique imagery.</p>
+           </div>
+        )}
+
+      </main>
+    </div>
+  );
+}
